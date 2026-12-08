@@ -2,7 +2,6 @@ import base64
 import datetime
 import json
 import os
-import urllib.parse
 import urllib.request
 
 REGION = os.environ.get("WOW_REGION", "us")
@@ -11,14 +10,30 @@ HOUSE_ID = os.environ.get("WOW_HOUSE_ID", "113")     # 113 = Horde PvP
 CLIENT_ID = os.environ["BLIZZARD_CLIENT_ID"].strip()
 CLIENT_SECRET = os.environ["BLIZZARD_CLIENT_SECRET"].strip()
 
-# Tracked Alchemy Mats & Products (matches local app items.json)
-TRACKED_ITEM_IDS = {
-    13463, 13464, 13465, 13466, 13467, 13468, 8846, 13423, 7068,
-    13452, 13454, 13446, 13444, 13447, 13457, 13510, 13512, 13511,
+# Auto-mode: records ALL active AH commodities automatically (zero maintenance even across patches!)
+# Plus individual (non-commodity) auctions for known Recipe/Pattern/Plan/Schematic/Gear IDs below:
+EXTRA_INDIVIDUAL_IDS = {
+    2555, 3395, 3737, 4609, 5486, 5642, 6044, 6045, 6046, 6661, 6892, 7678,
+    7975, 7989, 9032, 9300, 9301, 9302, 10602, 10607, 12228, 12231, 12232,
+    12239, 12240, 12639, 12640, 12696, 12699, 12725, 13478, 13480, 13490,
+    13491, 13492, 13493, 13494, 13495, 13496, 13497, 13499, 13500, 13501,
+    13518, 13520, 13521, 13522, 13939, 13940, 13941, 13942, 13945, 13946,
+    13947, 13948, 13949, 14046, 14103, 14106, 14111, 14155, 14156, 14468,
+    14483, 14484, 14492, 14497, 14510, 14526, 15050, 15051, 15052, 15062,
+    15063, 15086, 15088, 15138, 15740, 15747, 15758, 15759, 15763, 15772,
+    15776, 15781, 16042, 16046, 16047, 16050, 16051, 16110, 16111, 16221,
+    16979, 16980, 16982, 16983, 16984, 17014, 17017, 17018, 17022, 17023,
+    17025, 17051, 17062, 17709, 18046, 18264, 18267, 18283, 18290, 18407,
+    18487, 18508, 18510, 18511, 18516, 18518, 18519, 18648, 18651, 19049,
+    19050, 19169, 19209, 19331, 19332, 19682, 19683, 19684, 19764, 19765,
+    19766, 20013, 20452, 20751, 20752, 20753, 20754, 20755, 20757, 20758,
+    21025, 21099, 21219, 21340, 21341, 21342, 21357, 21358, 21371, 21547,
+    22246, 22248, 22249, 22251, 22252, 22306, 22307, 22308, 22310, 22312,
+    22385, 22388,
 }
 
 HISTORY_PATH = os.path.join("data", "history.json")
-MAX_SNAPSHOTS = 720  # 30 days of hourly data
+MAX_SNAPSHOTS = 336  # 14 full days of hourly data (2 complete weekly cycles)
 
 
 def get_token() -> str:
@@ -36,28 +51,33 @@ def get_token() -> str:
         return json.loads(resp.read().decode("utf-8"))["access_token"]
 
 
-def fetch_commodities(token: str) -> list:
-    url = (
-        f"https://{REGION}.api.blizzard.com/data/wow/ruleset/{RULESET_ID}"
-        f"/auctions/{HOUSE_ID}/commodities?namespace=dynamic-forever-{REGION}"
-    )
+def fetch_json(url: str, token: str) -> dict:
     req = urllib.request.Request(
         url,
         headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
     )
     with urllib.request.urlopen(req, timeout=60) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-        return data.get("auctions", [])
+        return json.loads(resp.read().decode("utf-8"))
 
 
 def main():
     token = get_token()
-    auctions = fetch_commodities(token)
+    base = f"https://{REGION}.api.blizzard.com/data/wow/ruleset/{RULESET_ID}/auctions/{HOUSE_ID}"
+    ns = f"namespace=dynamic-forever-{REGION}"
+
+    # 1. ALL commodities (herbs, potions, elixirs, flasks, food, cloth, leather, bars, stones, dusts, oils, bombs, etc.)
+    comm_auctions = fetch_json(f"{base}/commodities?{ns}", token).get("auctions", [])
+
+    # 2. Individual auctions (filtered to recipes/patterns/plans/crafted gear so JSON stays fast & compact)
+    try:
+        ind_auctions = fetch_json(f"{base}?{ns}", token).get("auctions", [])
+    except Exception:
+        ind_auctions = []
 
     grouped = {}
-    for a in auctions:
+    for a in comm_auctions:
         iid = int(a.get("item", {}).get("id", 0))
-        if iid not in TRACKED_ITEM_IDS:
+        if iid <= 0:
             continue
         price = int(a.get("unit_price") or a.get("buyout") or 0)
         qty = int(a.get("quantity") or 1)
@@ -65,9 +85,20 @@ def main():
             continue
         grouped.setdefault(iid, []).append((price, qty))
 
+    for a in ind_auctions:
+        iid = int(a.get("item", {}).get("id", 0))
+        if iid not in EXTRA_INDIVIDUAL_IDS:
+            continue
+        buyout = int(a.get("buyout") or 0)
+        unit_p = int(a.get("unit_price") or 0)
+        qty = int(a.get("quantity") or 1)
+        price = unit_p if unit_p > 0 else (int(buyout / max(1, qty)) if buyout > 0 else 0)
+        if price <= 0:
+            continue
+        grouped.setdefault(iid, []).append((price, qty))
+
     now = datetime.datetime.now()
-    # Convert Python weekday (Mon=0..Sun=6) to JS/PowerShell DayOfWeek (Sun=0..Sat=6)
-    dow = (now.weekday() + 1) % 7
+    dow = (now.weekday() + 1) % 7  # Sun=0..Sat=6
     prices_map = {}
 
     for iid, rows in grouped.items():
@@ -77,12 +108,19 @@ def main():
         target_q = max(1, int(total_q * 0.15))
         acc = 0
         market_p = min_p
+        tier_map = {}
+        found_market = False
         for p, q in rows:
+            tier_map[p] = tier_map.get(p, 0) + q
             acc += q
-            if acc >= target_q:
+            if not found_market and acc >= target_q:
                 market_p = p
-                break
-        prices_map[str(iid)] = {"min": min_p, "market": market_p, "qty": total_q}
+                found_market = True
+        entry = {"min": min_p, "market": market_p, "qty": total_q}
+        # Store top 6 cheapest price tiers for active items to compute real hourly sales velocity
+        if total_q >= 5:
+            entry["levels"] = [[p, tier_map[p]] for p in sorted(tier_map.keys())[:6]]
+        prices_map[str(iid)] = entry
 
     snap = {
         "ts": now.strftime("%Y-%m-%dT%H:%M:%S"),
@@ -103,14 +141,26 @@ def main():
         except Exception:
             history = []
 
-    history.append(snap)
-    if len(history) > MAX_SNAPSHOTS:
-        history = history[-MAX_SNAPSHOTS:]
+    # Deduplicate by hour bucket (YYYY-MM-DDTHH)
+    by_hour = {}
+    for s in history:
+        ts = s.get("ts", "")
+        if ts:
+            by_hour[ts[:13]] = s
+    by_hour[snap["ts"][:13]] = snap
+
+    merged = sorted(by_hour.values(), key=lambda x: x.get("ts", ""))
+    if len(merged) > MAX_SNAPSHOTS:
+        merged = merged[-MAX_SNAPSHOTS:]
 
     with open(HISTORY_PATH, "w", encoding="utf-8") as f:
-        json.dump(history, f, separators=(",", ":"))
+        json.dump(merged, f, separators=(",", ":"))
 
-    print(f"Scan OK: {len(prices_map)} items matched out of {len(auctions)} listings. Total snapshots: {len(history)}")
+    print(
+        f"Scan OK: {len(prices_map)} items recorded "
+        f"(from {len(comm_auctions)} commodities + {len(ind_auctions)} individual). "
+        f"Total hours stored: {len(merged)}"
+    )
 
 
 if __name__ == "__main__":
