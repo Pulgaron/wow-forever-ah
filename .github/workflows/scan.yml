@@ -1,0 +1,36 @@
+name: WoW Forever AH Hourly Scan (24/7)
+
+on:
+  schedule:
+    # Corre cada hora en el minuto 15 (24 veces al dia)
+    - cron: "15 * * * *"
+  # Permite ejecutarlo manualmente con 1 clic desde la pestana Actions
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run Blizzard AH Collector
+        env:
+          BLIZZARD_CLIENT_ID: ${{ secrets.BLIZZARD_CLIENT_ID }}
+          BLIZZARD_CLIENT_SECRET: ${{ secrets.BLIZZARD_CLIENT_SECRET }}
+          WOW_REGION: "us"
+          WOW_RULESET_ID: "1"
+          WOW_HOUSE_ID: "113"
+          TZ: "America/Mexico_City"
+        run: python3 collector.py
+
+      - name: Commit updated history.json
+        run: |
+          git config user.name "WoW Forever Tracker Bot"
+          git config user.email "bot@users.noreply.github.com"
+          git add data/history.json
+          git diff --staged --quiet || git commit -m "AH scan $(date '+%Y-%m-%d %H:%M')"
+          git push
