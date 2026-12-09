@@ -1,7 +1,10 @@
 import base64
 import datetime
+import email.utils
 import json
 import os
+import time
+import urllib.error
 import urllib.request
 
 REGION = os.environ.get("WOW_REGION", "us")
@@ -51,13 +54,32 @@ def get_token() -> str:
         return json.loads(resp.read().decode("utf-8"))["access_token"]
 
 
-def fetch_json(url: str, token: str) -> dict:
-    req = urllib.request.Request(
-        url,
-        headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
-    )
-    with urllib.request.urlopen(req, timeout=60) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+def fetch_json_with_headers(url: str, token: str, max_retries: int = 3):
+    for attempt in range(1, max_retries + 1):
+        req = urllib.request.Request(
+            url,
+            headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                last_mod = resp.headers.get("Last-Modified")
+                return json.loads(resp.read().decode("utf-8")), last_mod
+        except urllib.error.HTTPError as e:
+            if e.code not in (429, 500, 502, 503, 504) or attempt == max_retries:
+                raise
+            wait = 2 ** (attempt - 1)
+            print(f"HTTP {e.code} on attempt {attempt}/{max_retries}, retrying in {wait}s...")
+            time.sleep(wait)
+        except Exception:
+            if attempt == max_retries:
+                raise
+            time.sleep(2 ** (attempt - 1))
+    return {}, None
+
+
+def fetch_json(url: str, token: str, max_retries: int = 3) -> dict:
+    data, _ = fetch_json_with_headers(url, token, max_retries=max_retries)
+    return data
 
 
 def main():
@@ -66,7 +88,8 @@ def main():
     ns = f"namespace=dynamic-forever-{REGION}"
 
     # 1. ALL commodities (herbs, potions, elixirs, flasks, food, cloth, leather, bars, stones, dusts, oils, bombs, etc.)
-    comm_auctions = fetch_json(f"{base}/commodities?{ns}", token).get("auctions", [])
+    comm_data, comm_last_mod = fetch_json_with_headers(f"{base}/commodities?{ns}", token)
+    comm_auctions = comm_data.get("auctions", [])
 
     # 2. Individual auctions (filtered to recipes/patterns/plans/crafted gear so JSON stays fast & compact)
     try:
@@ -81,9 +104,10 @@ def main():
             continue
         price = int(a.get("unit_price") or a.get("buyout") or 0)
         qty = int(a.get("quantity") or 1)
+        tl = str(a.get("time_left") or "").upper()
         if price <= 0:
             continue
-        grouped.setdefault(iid, []).append((price, qty))
+        grouped.setdefault(iid, []).append((price, qty, tl))
 
     for a in ind_auctions:
         iid = int(a.get("item", {}).get("id", 0))
@@ -92,33 +116,41 @@ def main():
         buyout = int(a.get("buyout") or 0)
         unit_p = int(a.get("unit_price") or 0)
         qty = int(a.get("quantity") or 1)
+        tl = str(a.get("time_left") or "").upper()
         price = unit_p if unit_p > 0 else (int(buyout / max(1, qty)) if buyout > 0 else 0)
         if price <= 0:
             continue
-        grouped.setdefault(iid, []).append((price, qty))
+        grouped.setdefault(iid, []).append((price, qty, tl))
 
+    # Stamp with Blizzard's official Last-Modified timestamp (converted to local TZ) so hours match Undermine 1:1
     now = datetime.datetime.now()
+    if comm_last_mod:
+        try:
+            now = email.utils.parsedate_to_datetime(comm_last_mod).astimezone().replace(tzinfo=None)
+        except Exception:
+            now = datetime.datetime.now()
     dow = (now.weekday() + 1) % 7  # Sun=0..Sat=6
     prices_map = {}
 
     for iid, rows in grouped.items():
         rows.sort(key=lambda x: x[0])
         min_p = rows[0][0]
-        total_q = sum(q for _, q in rows)
+        total_q = sum(q for _, q, _ in rows)
         target_q = max(1, int(total_q * 0.15))
         acc = 0
         market_p = min_p
         tier_map = {}
         found_market = False
-        for p, q in rows:
-            tier_map[p] = tier_map.get(p, 0) + q
+        for p, q, tl in rows:
+            # Exclude SHORT (<30 min) listings from price tiers to filter expiring auctions
+            if tl != "SHORT":
+                tier_map[p] = tier_map.get(p, 0) + q
             acc += q
             if not found_market and acc >= target_q:
                 market_p = p
                 found_market = True
         entry = {"min": min_p, "market": market_p, "qty": total_q}
-        # Store top 6 cheapest price tiers for active items to compute real hourly sales velocity
-        if total_q >= 5:
+        if total_q >= 5 and tier_map:
             entry["levels"] = [[p, tier_map[p]] for p in sorted(tier_map.keys())[:6]]
         prices_map[str(iid)] = entry
 
@@ -153,11 +185,13 @@ def main():
     if len(merged) > MAX_SNAPSHOTS:
         merged = merged[-MAX_SNAPSHOTS:]
 
-    with open(HISTORY_PATH, "w", encoding="utf-8") as f:
+    tmp_path = f"{HISTORY_PATH}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
         json.dump(merged, f, separators=(",", ":"))
+    os.replace(tmp_path, HISTORY_PATH)
 
     print(
-        f"Scan OK: {len(prices_map)} items recorded "
+        f"Scan OK [{snap['ts']}] (Last-Modified={comm_last_mod}): {len(prices_map)} items recorded "
         f"(from {len(comm_auctions)} commodities + {len(ind_auctions)} individual). "
         f"Total hours stored: {len(merged)}"
     )
